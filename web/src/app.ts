@@ -87,7 +87,7 @@ function slots(length: number, confirmed: (string | null)[], draft: string): str
     const extra = i >= length ? " over" : "";
     cells.push(`<span class="tile lg ${cls}${extra}">${esc(known ?? typed ?? "")}</span>`);
   }
-  return `<div class="tiles lg center" aria-label="${length} 個字">${cells.join("")}</div>`;
+  return `<div class="tiles lg center slots" aria-label="${length} 個字">${cells.join("")}</div>`;
 }
 
 // ---------- speech (browser TTS, no API cost) ----------
@@ -283,6 +283,57 @@ function setScreen(s: Screen) {
   render();
 }
 
+// ---------- back gesture / back button ----------
+//
+// Every screen other than the start screen sits one history entry above it, and an open lookup
+// sheet one more. The system back gesture (Android swipe, browser back) then steps back inside the
+// app instead of leaving it: sheet → screen → start screen, and only then out of the app.
+
+/** History depth this app has pushed, tracked here because history.go() lands asynchronously. */
+let histDepth = 0;
+/** popstate events caused by our own history.go() calls, to be ignored when they arrive. */
+let ownPops = 0;
+try { history.replaceState({ depth: 0 }, ""); } catch { /* history unavailable */ }
+
+function wantedDepth(): number {
+  return (screen.name === "start" ? 0 : 1) + (lookup ? 1 : 0);
+}
+
+/** Bring the history stack in line with what is on screen (called after every render). */
+function syncHistory() {
+  const want = wantedDepth();
+  try {
+    while (histDepth < want) { histDepth += 1; history.pushState({ depth: histDepth }, ""); }
+    if (histDepth > want) { ownPops += 1; history.go(want - histDepth); histDepth = want; }
+  } catch { /* history unavailable: back simply leaves the app */ }
+}
+
+function inGame(game: Game): boolean {
+  return screen.name === "play" && screen.game === game;
+}
+
+/** Leave whatever is on screen for the start screen, stopping the mic and any playing audio. */
+function goHome() {
+  if (screen.name === "play") {
+    resetUi();
+    releaseQuestionAudio(screen.game.questions[screen.game.index]);
+    try { window.speechSynthesis?.cancel(); } catch { /* ignore */ }
+  }
+  if (screen.name === "vocab") { review.done = 0; review.shownAt = 0; review.flipped = false; review.flippedAt = 0; }
+  lookup = null;
+  ui.error = "";
+  setScreen({ name: "start" });
+}
+
+window.addEventListener("popstate", (e) => {
+  if (ownPops > 0) { ownPops -= 1; return; }
+  const depth = typeof (e.state as { depth?: unknown } | null)?.depth === "number" ? (e.state as { depth: number }).depth : 0;
+  histDepth = depth;
+  if (lookup && depth < wantedDepth()) { lookup = null; render(); return; }
+  if (depth === 0 && screen.name !== "start") { goHome(); return; }
+  render();
+});
+
 // ---------- rendering ----------
 
 function renderHeader() {
@@ -304,6 +355,11 @@ function renderHeader() {
 
 function render() {
   renderHeader();
+  renderScreen();
+  syncHistory();
+}
+
+function renderScreen() {
   switch (screen.name) {
     case "start": return renderStart();
     case "loading": root.innerHTML = `<section class="card center pad"><span class="spinner"></span>${esc(screen.text)}</section>`; return;
@@ -313,6 +369,14 @@ function render() {
     case "stats": return renderStats();
   }
 }
+
+// The brand link used to reload the page; go home in-app so history stays in step.
+topbar.addEventListener("click", (e) => {
+  const a = (e.target as HTMLElement).closest("a.brand");
+  if (!a) return;
+  e.preventDefault();
+  goHome();
+});
 
 /** 🏆 best score for a mode at the currently selected level; "—" when never played. */
 function bestBadge(mode: Mode): string {
@@ -407,7 +471,7 @@ function renderStats() {
       <div class="bookhead"><span class="muted small">每週總分（週一到週日）</span><button id="home" class="btn ghost sm">✕</button></div>
       <ul class="weeks">${rows}</ul>
     </section>`;
-  root.querySelector("#home")?.addEventListener("click", () => setScreen({ name: "start" }));
+  root.querySelector("#home")?.addEventListener("click", goHome);
 }
 
 function violationText(v: Violation): string {
@@ -886,7 +950,7 @@ function renderVocab() {
     root.innerHTML = `<section class="card center pad"><div class="big-emoji">📒</div><h2>${review.done ? "今天複習完了" : "詞本是空的"}</h2>
       <p class="muted">${review.done ? `記住了 ${review.done} 張` : "玩口說模式，在回饋區按「＋ 詞本」就會加進來。"}</p>
       <button id="home" class="btn lg block" style="margin-top:12px">回首頁</button></section>`;
-    root.querySelector("#home")?.addEventListener("click", () => { review.done = 0; setScreen({ name: "start" }); });
+    root.querySelector("#home")?.addEventListener("click", goHome);
     return;
   }
   if (!review.shownAt) { review.shownAt = Date.now(); review.flipped = false; review.flippedAt = 0; }
@@ -919,7 +983,7 @@ function renderVocab() {
     review.shownAt = 0; review.flipped = false; review.flippedAt = 0; review.dragX = 0;
     render();
   };
-  root.querySelector("#home")?.addEventListener("click", () => { review.done = 0; review.shownAt = 0; review.flipped = false; review.flippedAt = 0; setScreen({ name: "start" }); });
+  root.querySelector("#home")?.addEventListener("click", goHome);
   root.querySelector("#say")?.addEventListener("click", () => {
     if (card.type !== "word") { speak(review.flipped ? card.fixed : card.wrong); return; }
     if (review.flipped) { speak(`${card.word}. ${card.example}`); return; }
@@ -978,7 +1042,7 @@ function renderSummary(game: Game, record: { previous: number | null; isNew: boo
       <button id="share" class="btn ghost block" style="margin-top:10px">分享成績</button>
       <div id="sharemsg" class="small muted" style="min-height:18px;margin-top:6px"></div>
     </section>`;
-  root.querySelector("#again")?.addEventListener("click", () => { ui.error = ""; setScreen({ name: "start" }); });
+  root.querySelector("#again")?.addEventListener("click", goHome);
   root.querySelector("#share")?.addEventListener("click", async () => {
     const msg = root.querySelector("#sharemsg");
     const outcome = await share(shareText(game, record));
@@ -993,6 +1057,7 @@ async function startGame() {
   setScreen({ name: "loading", text: "" });
   try {
     const r = await api.round(chosenMode, chosenLevel);
+    if (screen.name !== "loading") return; // backed out while the round was loading
     const features = r.features ?? { stt: false, tts: false };
     const game: Game = {
       mode: r.mode,
@@ -1014,6 +1079,7 @@ async function startGame() {
     setScreen({ name: "play", game });
     if (game.mode === "reverse") await loadClue(game, game.questions[0]);
   } catch (e) {
+    if (screen.name !== "loading") return;
     ui.error = e instanceof Error ? e.message : "無法開始遊戲";
     setScreen({ name: "start" });
   }
@@ -1265,6 +1331,7 @@ async function giveUp(game: Game) {
   try {
     if (game.mode === "reverse") {
       const r = await api.giveUp(qs.q.id);
+      if (!inGame(game)) return;
       qs.answer = r.answer;
       qs.answerTags = r.tags;
       qs.referenceEnglish = r.reference_english;
@@ -1287,6 +1354,7 @@ async function giveUp(game: Game) {
       }
     }
   } catch (e) {
+    if (!inGame(game)) return;
     ui.busy = false;
     ui.error = e instanceof ApiError ? e.message : "操作失敗，請再試一次。";
     render();
@@ -1300,11 +1368,13 @@ async function loadClue(game: Game, qs: QuestionState) {
   try {
     const known = knownChars(qs).map((c, i) => (c ? i : -1)).filter((i) => i >= 0);
     const r = await api.describe(qs.q.id, qs.clues.length + 1, qs.clues, known);
+    if (!inGame(game)) return; // left the game while the clue was loading
     qs.clues.push(r.description);
     if (r.reveal) qs.revealed = { ...(qs.revealed ?? {}), [r.reveal.index]: r.reveal.char };
     qs.shownClue = undefined;
     void playClue(qs, qs.clues.length - 1);
   } catch (e) {
+    if (!inGame(game)) return;
     ui.error = e instanceof Error ? e.message : "無法取得描述";
   }
   ui.busy = false;
@@ -1344,6 +1414,7 @@ async function submit(game: Game) {
     try {
       const previousGuesses = qs.turns.map((t) => t.guess ?? "").filter(Boolean);
       const r = await api.guess(qs.q.id, game.level, q.forbiddenWords.map((w) => w.en), descriptions, previousGuesses);
+      if (!inGame(game)) { if (audioUrl) URL.revokeObjectURL(audioUrl); return; }
       if (!r.ok) {
         ui.violations = r.violations;
         if (audioUrl) URL.revokeObjectURL(audioUrl);
@@ -1364,6 +1435,7 @@ async function submit(game: Game) {
         }
       }
     } catch (e) {
+      if (!inGame(game)) return;
       ui.error = e instanceof ApiError ? e.message : "送出失敗，請再試一次。";
     }
     ui.busy = false;
@@ -1375,6 +1447,7 @@ async function submit(game: Game) {
     try {
       const attempt = qs.turns.length + 1;
       const r = await api.reverseGuess(qs.q.id, text, attempt);
+      if (!inGame(game)) return;
       qs.turns.push({ you: text, correct: r.correct, positions: r.positions });
       ui.draft = "";
       if (r.correct || attempt >= game.maxGuesses) {
@@ -1393,6 +1466,7 @@ async function submit(game: Game) {
       await loadClue(game, qs);
       return;
     } catch (e) {
+      if (!inGame(game)) return;
       ui.error = e instanceof ApiError ? e.message : "送出失敗，請再試一次。";
     }
     ui.busy = false;
