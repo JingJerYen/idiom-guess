@@ -76,6 +76,7 @@ export type Screen =
   | { name: "play"; game: Game }
   | { name: "summary"; game: Game; record: RecordResult }
   | { name: "vocab" }
+  | { name: "known" }
   | { name: "stats" };
 
 /** Outcome of comparing a finished round with the stored best score for its mode + level. */

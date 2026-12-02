@@ -280,6 +280,12 @@ ul.fb .fi { text-align: center; }
 .swipe button { border: 0; background: transparent; font-size: 14px; font-weight: 700; cursor: pointer; padding: 8px 4px; }
 .swipe .l { color: var(--accent); }
 .swipe .r { color: var(--ok); }
+.swipe .nav { color: var(--ink); }
+.swipe .nav:disabled { color: var(--muted); opacity: 0.4; cursor: default; }
+.bookcard .cnt.known { background: var(--ok); }
+.fc .zh.sub { font-size: 20px; font-weight: 700; color: var(--muted); margin-top: 4px; }
+.knownactions { display: flex; justify-content: space-between; align-items: center; margin-top: 14px; gap: 8px; }
+.knownactions .btn.danger { border-color: var(--accent); color: var(--accent); }
 
 /* ---- summary ---- */
 .summary .big { font-size: 64px; font-weight: 900; line-height: 1; margin: 8px 0 2px; }

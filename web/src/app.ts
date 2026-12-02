@@ -1,7 +1,7 @@
 import { api, ApiError, transcribeClip, ttsUrl, type Level, type Mode, type Violation } from "./api.js";
 import { canListen, joinOverlap, startListening, type Listener } from "./speech.js";
 import { canRecord, joinClips, startRecording, type Recording } from "./recorder.js";
-import { addFromFeedback, blankWord, cardCount, dateStamp, exportText, keepCard, listCards, removeCard, type Card } from "./vocab.js";
+import { addFromFeedback, blankWord, cardCount, dateStamp, exportText, forgetKnown, keepCard, knownCount, listCards, listKnown, markKnown, relearnCard, type Card } from "./vocab.js";
 import { listRounds, recordRound, weekLabel, weeklyTotals } from "./history.js";
 import { MAX_ATTEMPTS, MAX_CHARS, MIN_WORDS, SENTENCE_BONUS, countWords, getBest, recordScore, scoreFor, type Game, type QuestionState, type Screen } from "./state.js";
 
@@ -366,6 +366,7 @@ function renderScreen() {
     case "play": return renderPlay(screen.game);
     case "summary": return renderSummary(screen.game, screen.record);
     case "vocab": return renderVocab();
+    case "known": return renderKnown();
     case "stats": return renderStats();
   }
 }
@@ -404,7 +405,8 @@ function renderStart() {
     </section>
     ${ui.error ? `<div class="alert error">${esc(ui.error)}</div>` : ""}
     <button id="start" class="btn lg block">開始</button>
-    <button id="book" class="card bookcard"><span class="l"><span class="icon">📒</span><span><b>詞本</b><span class="small muted">左右滑動複習，記住的就消失</span></span></span><span class="cnt ${cardCount() ? "" : "zero"}">${cardCount()}</span></button>
+    <button id="book" class="card bookcard"><span class="l"><span class="icon">📒</span><span><b>詞本</b><span class="small muted">左右滑動複習，記住的收進「已記住」</span></span></span><span class="cnt ${cardCount() ? "" : "zero"}">${cardCount()}</span></button>
+    ${knownCard()}
     ${weekCard()}
     ${installCard()}`;
   root.querySelector("#stats")?.addEventListener("click", () => setScreen({ name: "stats" }));
@@ -424,6 +426,14 @@ function renderStart() {
   );
   (root.querySelector("#start") as HTMLButtonElement).addEventListener("click", () => void startGame());
   root.querySelector("#book")?.addEventListener("click", openVocab);
+  root.querySelector("#knownbook")?.addEventListener("click", openKnown);
+}
+
+/** Start-screen entry to the remembered book; hidden until something has been remembered. */
+function knownCard(): string {
+  const n = knownCount();
+  if (!n) return "";
+  return `<button id="knownbook" class="card bookcard"><span class="l"><span class="icon">✅</span><span><b>已記住</b><span class="small muted">記得的字都在這，一張一張翻著看</span></span></span><span class="cnt known">${n}</span></button>`;
 }
 
 // ---------- install (PWA) ----------
@@ -918,10 +928,11 @@ function sessionCards(): Card[] {
  */
 async function exportVocab(): Promise<void> {
   const cards = newestFirst(listCards());
-  if (!cards.length) return;
+  const known = listKnown();
+  if (!cards.length && !known.length) return;
   // ASCII file name: some browsers drop a non-ASCII download name and save the file as "download".
   const name = `vocab-${dateStamp(new Date())}.txt`;
-  const text = exportText(cards);
+  const text = exportText(cards, new Date(), known);
   const file = new File([text], name, { type: "text/plain" });
   const touch = matchMedia("(pointer: coarse)").matches;
   if (touch && typeof navigator.canShare === "function" && navigator.canShare({ files: [file] })) {
@@ -949,8 +960,10 @@ function renderVocab() {
   if (!card) {
     root.innerHTML = `<section class="card center pad"><div class="big-emoji">📒</div><h2>${review.done ? "今天複習完了" : "詞本是空的"}</h2>
       <p class="muted">${review.done ? `記住了 ${review.done} 張` : "玩口說模式，在回饋區按「＋ 詞本」就會加進來。"}</p>
+      ${knownCount() ? `<button id="knownbook" class="btn ghost block" style="margin-top:12px">✅ 看已記住的 ${knownCount()} 張</button>` : ""}
       <button id="home" class="btn lg block" style="margin-top:12px">回首頁</button></section>`;
     root.querySelector("#home")?.addEventListener("click", goHome);
+    root.querySelector("#knownbook")?.addEventListener("click", openKnown);
     return;
   }
   if (!review.shownAt) { review.shownAt = Date.now(); review.flipped = false; review.flippedAt = 0; }
@@ -978,7 +991,7 @@ function renderVocab() {
   };
   const settle = (known: boolean) => {
     const recallMs = (review.flippedAt || Date.now()) - review.shownAt;
-    if (known && recallMs <= RECALL_LIMIT_MS) { removeCard(card.id); review.done += 1; review.queue = review.queue.filter((id) => id !== card.id); }
+    if (known && recallMs <= RECALL_LIMIT_MS) { markKnown(card.id); review.done += 1; review.queue = review.queue.filter((id) => id !== card.id); }
     else { keepCard(card.id); review.queue = [...review.queue.filter((id) => id !== card.id), card.id]; } // to the back of this session
     review.shownAt = 0; review.flipped = false; review.flippedAt = 0; review.dragX = 0;
     render();
@@ -1019,6 +1032,95 @@ function renderVocab() {
   fc.addEventListener("pointerup", end);
   fc.addEventListener("pointercancel", end);
   if (!review.flippedAt) window.setTimeout(() => { if (screen.name === "vocab" && !review.flippedAt) { const t = root.querySelector(".timer"); if (t) t.textContent = `⏱ ${Math.round((Date.now() - review.shownAt) / 1000)} 秒`; } }, 1000);
+}
+
+// ---------- remembered book ----------
+
+/** Browsing position in the remembered book, and whether the current card shows its answer side. */
+const known = { index: 0, flipped: false, dragX: 0, confirmDelete: false };
+
+function openKnown() {
+  known.index = 0; known.flipped = false; known.confirmDelete = false;
+  setScreen({ name: "known" });
+}
+
+/** Front: the Chinese / the mistake, as in review. Back: the English word or the corrected sentence. */
+function cardFace(card: Card, flipped: boolean): string {
+  if (card.type === "word") {
+    return `${flipped ? `<div class="en">${esc(card.word)}</div><div class="zh sub">${esc(card.zh || "")}</div>` : `<div class="zh">${esc(card.zh || "？")}</div>`}
+       <div class="ex">${flipped ? esc(card.example).replace(new RegExp(`\\b(${card.word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[a-z']*)`, "i"), "<b>$1</b>") : esc(blankWord(card.example, card.word))}</div>`;
+  }
+  return `<div class="zh gtitle">${esc(card.title)}</div>
+       ${flipped ? `<div class="ex fixed">${diffWords(card.wrong, card.fixed)}</div>` : `<div class="ex wrong">${esc(card.wrong)}</div>`}`;
+}
+
+function renderKnown() {
+  const cards = listKnown();
+  if (!cards.length) {
+    root.innerHTML = `<section class="card center pad"><div class="big-emoji">✅</div><h2>還沒有記住的字</h2>
+      <p class="muted">在詞本複習時，10 秒內想起來並往右滑，就會收進這裡。</p>
+      <button id="home" class="btn lg block" style="margin-top:12px">回首頁</button></section>`;
+    root.querySelector("#home")?.addEventListener("click", goHome);
+    return;
+  }
+  known.index = Math.min(Math.max(0, known.index), cards.length - 1);
+  const card = cards[known.index];
+  const last = cards.length - 1;
+  root.innerHTML = `<section>
+      <div class="bookhead"><span class="muted small">✅ 已記住 ${known.index + 1} / ${cards.length}</span><button id="home" class="btn ghost sm">✕</button></div>
+      <div class="stack">
+        <div id="fc" class="fc live ${card.type}"><span class="from">${esc(card.source)}</span>${cardFace(card, known.flipped)}
+          ${known.flipped ? "" : `<div class="hint">點一下看答案</div>`}</div>
+      </div>
+      <div class="swipe"><button id="prev" class="nav" ${known.index === 0 ? "disabled" : ""}>← 上一張</button><button id="next" class="nav" ${known.index === last ? "disabled" : ""}>下一張 →</button></div>
+      <div class="knownactions">
+        <button id="relearn" class="btn ghost sm">↩︎ 放回詞本再複習</button>
+        <button id="say" class="iconbtn saybig" aria-label="朗讀">🔊</button>
+        <button id="forget" class="btn ghost sm ${known.confirmDelete ? "danger" : ""}">${known.confirmDelete ? "確定刪除？" : "🗑 刪除"}</button>
+      </div>
+    </section>`;
+  const go = (d: number) => {
+    const i = known.index + d;
+    if (i < 0 || i > last) return;
+    known.index = i; known.flipped = false; known.confirmDelete = false;
+    render();
+  };
+  root.querySelector("#home")?.addEventListener("click", goHome);
+  root.querySelector("#prev")?.addEventListener("click", () => go(-1));
+  root.querySelector("#next")?.addEventListener("click", () => go(1));
+  root.querySelector("#relearn")?.addEventListener("click", () => { relearnCard(card.id); known.flipped = false; known.confirmDelete = false; render(); });
+  root.querySelector("#forget")?.addEventListener("click", () => {
+    if (!known.confirmDelete) { known.confirmDelete = true; render(); return; }
+    forgetKnown(card.id); known.flipped = false; known.confirmDelete = false; render();
+  });
+  root.querySelector("#say")?.addEventListener("click", () => {
+    if (card.type !== "word") speak(known.flipped ? card.fixed : card.wrong);
+    else if (known.flipped) speak(`${card.word}. ${card.example}`);
+    else void speakWithBeeps(blankWord(card.example, card.word).split("＿＿＿"));
+  });
+  // Tap flips; a horizontal drag of 60px+ moves to the previous / next card.
+  const fc = root.querySelector<HTMLElement>("#fc")!;
+  let startX = 0, dragging = false, moved = false;
+  fc.addEventListener("pointerdown", (e) => { startX = e.clientX; dragging = true; moved = false; fc.setPointerCapture(e.pointerId); });
+  fc.addEventListener("pointermove", (e) => {
+    if (!dragging) return;
+    const dx = e.clientX - startX;
+    if (Math.abs(dx) > 6) moved = true;
+    known.dragX = dx;
+    fc.style.transform = `translateX(${dx}px)`;
+  });
+  const end = () => {
+    if (!dragging) return;
+    dragging = false;
+    const dx = known.dragX;
+    known.dragX = 0;
+    fc.style.transform = "";
+    if (dx < -60 && known.index < last) go(1);
+    else if (dx > 60 && known.index > 0) go(-1);
+    else if (!moved) { known.flipped = !known.flipped; known.confirmDelete = false; render(); }
+  };
+  fc.addEventListener("pointerup", end);
+  fc.addEventListener("pointercancel", end);
 }
 
 function renderSummary(game: Game, record: { previous: number | null; isNew: boolean }) {
@@ -1073,7 +1175,7 @@ async function startGame() {
     useServerTts = features.tts;
     // Whisper needs a recorder; devices without MediaRecorder keep the browser recogniser.
     useWhisper = features.stt && canRecord;
-    modelBadge = r.mock ? "MOCK" : "Haiku";
+    modelBadge = r.mock ? "MOCK" : ""; // the live model name is not shown to players
     for (const old of game.questions) releaseQuestionAudio(old);
     resetUi();
     setScreen({ name: "play", game });

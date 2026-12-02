@@ -1,6 +1,8 @@
 /**
  * Personal word book kept in localStorage. Cards are added silently from the feedback of a
- * question; reviewing is a swipe deck where a card is removed once the player recalls it quickly.
+ * question; reviewing is a swipe deck where a card leaves the deck once the player recalls it
+ * quickly. Recalled cards are not thrown away: they move to a separate "remembered" book that can
+ * be browsed one by one and sent back to the deck.
  */
 
 export interface WordCard {
@@ -26,13 +28,17 @@ export interface GrammarCard {
   misses: number;
 }
 
-export type Card = WordCard | GrammarCard;
+export type Card = (WordCard | GrammarCard) & {
+  /** When the card was recalled and moved to the remembered book (remembered cards only). */
+  knownAt?: number;
+};
 
 const KEY = "idiom.vocab";
+const KNOWN_KEY = "idiom.known";
 
-function read(): Card[] {
+function load(key: string): Card[] {
   try {
-    const raw = localStorage.getItem(KEY);
+    const raw = localStorage.getItem(key);
     const list = raw ? (JSON.parse(raw) as Card[]) : [];
     return Array.isArray(list) ? list : [];
   } catch {
@@ -40,9 +46,14 @@ function read(): Card[] {
   }
 }
 
-function write(cards: Card[]) {
-  try { localStorage.setItem(KEY, JSON.stringify(cards)); } catch { /* storage unavailable */ }
+function save(key: string, cards: Card[]) {
+  try { localStorage.setItem(key, JSON.stringify(cards)); } catch { /* storage unavailable */ }
 }
+
+const read = () => load(KEY);
+const write = (cards: Card[]) => save(KEY, cards);
+const readKnown = () => load(KNOWN_KEY);
+const writeKnown = (cards: Card[]) => save(KNOWN_KEY, cards);
 
 export function listCards(): Card[] {
   return read();
@@ -72,12 +83,15 @@ export function exampleUsable(example: string, word: string): boolean {
  */
 export function addFromFeedback(source: string, words: NewWord[], grammar: NewGrammar | null): number {
   const cards = read();
+  const known = readKnown();
   let added = 0;
   for (const w of words) {
     const word = w.word.trim();
     if (!word) continue;
     const usable = exampleUsable(w.example ?? "", word);
-    const existing = cards.find((c): c is WordCard => c.type === "word" && c.word.toLowerCase() === word.toLowerCase());
+    const same = (c: Card): c is WordCard & Card => c.type === "word" && c.word.toLowerCase() === word.toLowerCase();
+    // A word already remembered stays in the remembered book (its example is refreshed there).
+    const existing = cards.find(same) ?? known.find(same);
     if (existing) {
       if (usable) existing.example = w.example.trim();
       if (w.zh) existing.zh = w.zh;
@@ -88,18 +102,52 @@ export function addFromFeedback(source: string, words: NewWord[], grammar: NewGr
     added++;
   }
   if (grammar && grammar.title.trim() && grammar.wrong.trim() && grammar.fixed.trim()) {
-    const dup = cards.some((c) => c.type === "grammar" && c.wrong.trim().toLowerCase() === grammar.wrong.trim().toLowerCase());
+    const dup = [...cards, ...known].some((c) => c.type === "grammar" && c.wrong.trim().toLowerCase() === grammar.wrong.trim().toLowerCase());
     if (!dup) {
       cards.push({ id: newId(), type: "grammar", title: grammar.title, wrong: grammar.wrong, fixed: grammar.fixed, source, createdAt: Date.now(), misses: 0 });
       added++;
     }
   }
   write(cards);
+  writeKnown(known);
   return added;
 }
 
 export function removeCard(id: string) {
   write(read().filter((c) => c.id !== id));
+}
+
+/** Cards the player recalled in review, most recently remembered first. */
+export function listKnown(): Card[] {
+  return readKnown().sort((a, b) => (b.knownAt ?? 0) - (a.knownAt ?? 0));
+}
+
+export function knownCount(): number {
+  return readKnown().length;
+}
+
+/** Recalled in time: take the card out of the review deck and keep it in the remembered book. */
+export function markKnown(id: string, now = Date.now()) {
+  const cards = read();
+  const card = cards.find((c) => c.id === id);
+  if (!card) return;
+  write(cards.filter((c) => c.id !== id));
+  writeKnown([...readKnown().filter((c) => c.id !== id), { ...card, knownAt: now, misses: 0 }]);
+}
+
+/** Send a remembered card back to the review deck (at the front, as if newly added). */
+export function relearnCard(id: string, now = Date.now()) {
+  const known = readKnown();
+  const card = known.find((c) => c.id === id);
+  if (!card) return;
+  writeKnown(known.filter((c) => c.id !== id));
+  const { knownAt: _gone, ...rest } = card;
+  write([...read().filter((c) => c.id !== id), { ...rest, createdAt: now, misses: 0 }]);
+}
+
+/** Delete a remembered card for good. */
+export function forgetKnown(id: string) {
+  writeKnown(readKnown().filter((c) => c.id !== id));
 }
 
 /** Keep a card after a miss or a slow recall: bump its counter and move it to the back of the deck. */
@@ -128,7 +176,7 @@ function escapeRe(s: string): string {
 }
 
 /** Plain-text dump of the word book, for export to a .txt file (local download or share sheet). */
-export function exportText(cards: Card[], now: Date = new Date()): string {
+export function exportText(cards: Card[], now: Date = new Date(), known: Card[] = []): string {
   const words = cards.filter((c): c is WordCard => c.type === "word");
   const grammar = cards.filter((c): c is GrammarCard => c.type === "grammar");
   const lines: string[] = [`繞著說 詞本  ${dateStamp(now)}`, `單字 ${words.length} 個，文法 ${grammar.length} 則`, ""];
@@ -146,6 +194,14 @@ export function exportText(cards: Card[], now: Date = new Date()): string {
       lines.push(`${g.title}${g.source ? `  （${g.source}）` : ""}`);
       lines.push(`  ✗ ${g.wrong}`);
       lines.push(`  ✓ ${g.fixed}`);
+    }
+    lines.push("");
+  }
+  if (known.length) {
+    lines.push(`【已記住】${known.length} 張`);
+    for (const c of known) {
+      if (c.type === "word") lines.push(`${c.word}  ${c.zh}`, ...(c.example ? [`  ${c.example}`] : []));
+      else lines.push(c.title, `  ✗ ${c.wrong}`, `  ✓ ${c.fixed}`);
     }
     lines.push("");
   }
